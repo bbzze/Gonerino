@@ -1945,21 +1945,23 @@ static BOOL ObjectIsClassNamed(id object, NSString *className)
 }
 
 // ---------------------------------------------------------------------------
-// AI LABEL PROBE v2 (experimental, temporary)
-// Looks through the data YouTube attaches to each feed item for wording that
-// suggests an "AI-generated / altered or synthetic" label. When something is
-// found it (1) shows a short message with a running count and (2) copies a
-// detailed report (video title, channel, and the text around the match) to the
-// clipboard so it can be pasted somewhere. Nothing is hidden by this build.
-// Set AI_PROBE to 0 to switch it off.
+// AI LABEL PROBE v3 (experimental, temporary)
+// Looks for wording that suggests an "AI-generated / altered or synthetic"
+// label in (1) the data behind feed items and video-page sections, and
+// (2) text actually drawn on screen. Every hit is logged: a short message
+// appears and a detailed report is copied to the clipboard. It also logs the
+// data of one chosen test video (kAIProbeTargetID). Nothing is hidden by this
+// build. Set AI_PROBE to 0 to switch it off.
 // ---------------------------------------------------------------------------
 #define AI_PROBE 1
 #if AI_PROBE
-static NSObject                       *gAIProbeLock;
-static NSMutableArray<NSString *>     *gAIProbeEntries;
-static NSMutableSet<NSString *>       *gAIProbeSeenItems;
-static NSMutableSet<NSString *>       *gAIProbeHitItems;
-static NSMutableSet<NSString *>       *gAIProbeHitKeys;
+static NSString *const kAIProbeTargetID = @"mtLDao4-kec";
+
+static NSObject                   *gAIProbeLock;
+static NSMutableArray<NSString *> *gAIProbeEntries;
+static NSMutableSet<NSString *>   *gAIProbeSeenItems;
+static NSMutableSet<NSString *>   *gAIProbeHitItems;
+static NSMutableSet<NSString *>   *gAIProbeHitKeys;
 
 static void AIProbeSetup(void)
 {
@@ -1973,6 +1975,14 @@ static void AIProbeSetup(void)
     });
 }
 
+static NSArray<NSString *> *AIProbeKeywords(void)
+{
+    return @[
+        @"synthetic", @"ai-generated", @"ai generated", @"made with ai", @"ai-altered",
+        @"altered or", @"digitally generated", @"significantly edited", @"ai label"
+    ];
+}
+
 static NSString *AIProbeShorten(NSString *text, NSUInteger maxLength)
 {
     if (text.length <= maxLength)
@@ -1980,12 +1990,12 @@ static NSString *AIProbeShorten(NSString *text, NSUInteger maxLength)
     return [[text substringToIndex:maxLength] stringByAppendingString:@"..."];
 }
 
-// Turns raw bytes around a match into readable text; unreadable bytes become "|".
-static NSString *AIProbePrintableSnippet(NSString *raw, NSRange match)
+// Turns raw bytes into readable text; unreadable bytes become "|".
+static NSString *AIProbePrintableSlice(NSString *raw, NSUInteger start, NSUInteger end)
 {
-    NSUInteger start = match.location > 80 ? match.location - 80 : 0;
-    NSUInteger end   = MIN(raw.length, NSMaxRange(match) + 100);
-    NSString  *slice = [raw substringWithRange:NSMakeRange(start, end - start)];
+    end                      = MIN(end, raw.length);
+    start                    = MIN(start, end);
+    NSString        *slice   = [raw substringWithRange:NSMakeRange(start, end - start)];
     NSMutableString *clean   = [NSMutableString stringWithCapacity:slice.length];
     BOOL             lastGap = NO;
     for (NSUInteger i = 0; i < slice.length; i++)
@@ -2005,43 +2015,51 @@ static NSString *AIProbePrintableSnippet(NSString *raw, NSRange match)
     return clean;
 }
 
+static NSString *AIProbePrintableSnippet(NSString *raw, NSRange match)
+{
+    NSUInteger start = match.location > 80 ? match.location - 80 : 0;
+    return AIProbePrintableSlice(raw, start, NSMaxRange(match) + 100);
+}
+
 static void AIProbeNoteHit(NSDictionary *info, NSString *keyword, NSString *where,
                            NSString *snippet)
 {
-    NSString *title   = info[@"title"] ?: @"";
-    NSString *videoID = info[@"id"] ?: @"";
-    NSString *channel = info[@"channel"] ?: @"";
-    NSString *itemKey = videoID.length > 0 ? videoID : title;
-    NSString *hitKey  = [NSString stringWithFormat:@"%@|%@|%@", itemKey, keyword, where];
+    NSString *title    = info[@"title"] ?: @"";
+    NSString *videoID  = info[@"id"] ?: @"";
+    NSString *channel  = info[@"channel"] ?: @"";
+    NSString *itemKey  = videoID.length > 0 ? videoID : title;
+    NSString *identity = itemKey.length > 0
+                             ? itemKey
+                             : [NSString stringWithFormat:@"#%lu", (unsigned long) snippet.hash];
+    NSString *hitKey   = [NSString stringWithFormat:@"%@|%@|%@", identity, keyword, where];
 
     NSString *clipboard = nil;
     NSString *toast     = nil;
     @synchronized(gAIProbeLock)
     {
-        if ([gAIProbeHitKeys containsObject:hitKey] || gAIProbeHitKeys.count >= 200)
+        if ([gAIProbeHitKeys containsObject:hitKey] || gAIProbeHitKeys.count >= 300)
             return;
         [gAIProbeHitKeys addObject:hitKey];
         if (itemKey.length > 0)
             [gAIProbeHitItems addObject:itemKey];
 
         NSString *entry = [NSString
-            stringWithFormat:@"- title: %@\n  channel: %@\n  id: %@\n  keyword: %@\n  where: %@\n  context: %@",
-                             AIProbeShorten(title, 100), AIProbeShorten(channel, 60), videoID,
-                             keyword, where, snippet];
+            stringWithFormat:@"- keyword: %@\n  where: %@\n  title: %@\n  channel: %@\n  id: %@\n  context: %@",
+                             keyword, where, AIProbeShorten(title, 100),
+                             AIProbeShorten(channel, 60), videoID, snippet];
         [gAIProbeEntries addObject:entry];
-        while (gAIProbeEntries.count > 8)
+        while (gAIProbeEntries.count > 12)
             [gAIProbeEntries removeObjectAtIndex:0];
 
-        NSUInteger hits = gAIProbeHitItems.count;
-        NSUInteger seen = MAX(gAIProbeSeenItems.count, hits);
-        clipboard       = [NSString
-            stringWithFormat:@"AI probe v2: %lu of %lu videos seen so far had a hit\n%@",
-                             (unsigned long) hits, (unsigned long) seen,
+        NSUInteger total = gAIProbeHitKeys.count;
+        clipboard        = [NSString
+            stringWithFormat:@"AI probe v3: %lu feed videos seen, %lu with a hit, %lu hits logged\n%@",
+                             (unsigned long) gAIProbeSeenItems.count,
+                             (unsigned long) gAIProbeHitItems.count, (unsigned long) total,
                              [gAIProbeEntries componentsJoinedByString:@"\n"]];
-        toast           = [NSString
-            stringWithFormat:@"AI probe: %lu of %lu videos have a hit (copied to clipboard)\n%@",
-                             (unsigned long) hits, (unsigned long) seen,
-                             AIProbeShorten(title, 50)];
+        toast            = [NSString stringWithFormat:@"AI probe: hit #%lu (clipboard updated)\n%@ - %@",
+                                                      (unsigned long) total, keyword,
+                                                      AIProbeShorten(where, 50)];
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         [UIPasteboard generalPasteboard].string = clipboard;
@@ -2064,8 +2082,7 @@ static void ProbeForAILabel(NSArray<id> *objects, NSDictionary *info)
         }
     }
 
-    NSArray<NSString *> *keywords =
-        @[ @"synthetic", @"ai-generated", @"ai generated", @"made with ai", @"ai-altered" ];
+    NSArray<NSString *> *keywords = AIProbeKeywords();
     NSArray<NSString *> *textKeys =
         @[ @"text", @"attributedText", @"accessibilityLabel", @"label", @"currentTitle" ];
 
@@ -2106,17 +2123,94 @@ static void ProbeForAILabel(NSArray<id> *objects, NSDictionary *info)
             NSString *raw = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
             if (raw.length == 0)
                 continue;
+            NSString *where =
+                [NSString stringWithFormat:@"raw data %@ (%@)", key, className];
             for (NSString *keyword in keywords)
             {
                 NSRange match = [raw rangeOfString:keyword options:NSCaseInsensitiveSearch];
                 if (match.location == NSNotFound)
                     continue;
-                AIProbeNoteHit(info, keyword,
-                               [NSString stringWithFormat:@"raw data %@ (%@)", key, className],
-                               AIProbePrintableSnippet(raw, match));
+                AIProbeNoteHit(info, keyword, where, AIProbePrintableSnippet(raw, match));
+            }
+            // The chosen test video: log the data around its ID whatever it says.
+            NSRange target = [raw rangeOfString:kAIProbeTargetID];
+            if (target.location != NSNotFound)
+            {
+                NSUInteger start = target.location > 200 ? target.location - 200 : 0;
+                AIProbeNoteHit(info, @"TEST-VIDEO", where,
+                               AIProbePrintableSlice(raw, start, NSMaxRange(target) + 500));
             }
         }
     }
+}
+
+// Looks at text drawn on screen (any view whose label/text mentions a keyword).
+static void AIProbeSweepView(UIView *view, NSUInteger *visited, NSArray<NSString *> *keywords)
+{
+    if (!view || *visited >= 6000)
+        return;
+    (*visited)++;
+
+    NSMutableArray<NSString *> *texts = [NSMutableArray arrayWithCapacity:3];
+    if ([view isKindOfClass:[UILabel class]])
+    {
+        NSString *labelText = ((UILabel *) view).text;
+        if (labelText.length > 0)
+            [texts addObject:labelText];
+    }
+    NSString *axLabel = view.accessibilityLabel;
+    if (axLabel.length > 0)
+        [texts addObject:axLabel];
+    NSString *axValue = view.accessibilityValue;
+    if (axValue.length > 0)
+        [texts addObject:axValue];
+
+    for (NSString *text in texts)
+    {
+        NSString *lower = text.lowercaseString;
+        for (NSString *keyword in keywords)
+        {
+            if (![lower containsString:keyword])
+                continue;
+            AIProbeNoteHit(@{}, keyword,
+                           [NSString stringWithFormat:@"on-screen view %@",
+                                                      NSStringFromClass([view class])],
+                           AIProbeShorten(text, 200));
+        }
+    }
+    for (UIView *subview in view.subviews)
+        AIProbeSweepView(subview, visited, keywords);
+}
+
+static void AIProbeScheduleSweep(void)
+{
+    AIProbeSetup();
+    static NSTimeInterval lastSweepTime = 0;
+    static NSUInteger     sweepCount    = 0;
+    NSTimeInterval        now           = [[NSProcessInfo processInfo] systemUptime];
+    @synchronized(gAIProbeLock)
+    {
+        if (sweepCount >= 25 || now - lastSweepTime < 4.0)
+            return;
+        lastSweepTime = now;
+        sweepCount++;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t) (2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+                       UIWindow *window = nil;
+                       for (UIWindow *candidate in [UIApplication sharedApplication].windows)
+                       {
+                           if (candidate.isKeyWindow)
+                           {
+                               window = candidate;
+                               break;
+                           }
+                       }
+                       if (!window)
+                           window = [UIApplication sharedApplication].windows.firstObject;
+                       NSUInteger visited = 0;
+                       AIProbeSweepView(window, &visited, AIProbeKeywords());
+                   });
 }
 #endif
 
@@ -2637,6 +2731,19 @@ static FeedMetadataRecord *MetadataRecordByCombining(FeedMetadataRecord *first,
             return YES;
     }
     return NO;
+}
+
++ (void)probeNodeForAILabel:(id)node
+{
+#if AI_PROBE
+    if (!node)
+        return;
+    NSMutableArray<id> *objects = [NSMutableArray arrayWithCapacity:24];
+    NSMutableSet       *visited = [NSMutableSet set];
+    AdaptElementsFeedNode(node, objects, visited);
+    ProbeForAILabel(objects, @{});
+    AIProbeScheduleSweep();
+#endif
 }
 
 + (void)showToast:(NSString *)message fromView:(UIView *)view
