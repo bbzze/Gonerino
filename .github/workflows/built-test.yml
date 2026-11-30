@@ -1,0 +1,39 @@
+name: Build test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Prepare Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+
+      - name: Prepare Theos
+        run: |
+          brew install ldid xz make
+          THEOS_DIR="$GITHUB_WORKSPACE/theos"
+          git clone --recursive https://github.com/theos/theos.git "$THEOS_DIR"
+          git clone --depth 1 https://github.com/theos/sdks.git "$RUNNER_TEMP/theos-sdks"
+          mkdir -p "$THEOS_DIR/sdks"
+          cp -a "$RUNNER_TEMP"/theos-sdks/*.sdk "$THEOS_DIR/sdks/"
+          echo "THEOS=$THEOS_DIR" >> "$GITHUB_ENV"
+
+      - name: Clone YouTubeHeader
+        run: git clone https://github.com/PoomSmart/YouTubeHeader $THEOS/include/YouTubeHeader
+
+      - name: Build package
+        run: gmake package FINALPACKAGE=1
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Gonerino-deb
+          path: packages/*.deb
