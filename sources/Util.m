@@ -1945,22 +1945,124 @@ static BOOL ObjectIsClassNamed(id object, NSString *className)
 }
 
 // ---------------------------------------------------------------------------
-// AI LABEL PROBE (experimental, temporary)
+// AI LABEL PROBE v2 (experimental, temporary)
 // Looks through the data YouTube attaches to each feed item for wording that
 // suggests an "AI-generated / altered or synthetic" label. When something is
-// found, a small on-screen message tells you WHERE it was found. Nothing is
-// hidden yet; this build only exists to answer: "does the feed carry the label?"
+// found it (1) shows a short message with a running count and (2) copies a
+// detailed report (video title, channel, and the text around the match) to the
+// clipboard so it can be pasted somewhere. Nothing is hidden by this build.
 // Set AI_PROBE to 0 to switch it off.
 // ---------------------------------------------------------------------------
 #define AI_PROBE 1
 #if AI_PROBE
-static void ProbeForAILabel(NSArray<id> *objects)
+static NSObject                       *gAIProbeLock;
+static NSMutableArray<NSString *>     *gAIProbeEntries;
+static NSMutableSet<NSString *>       *gAIProbeSeenItems;
+static NSMutableSet<NSString *>       *gAIProbeHitItems;
+static NSMutableSet<NSString *>       *gAIProbeHitKeys;
+
+static void AIProbeSetup(void)
 {
-    static NSMutableSet<NSString *> *reported   = nil;
-    static dispatch_once_t           onceToken;
+    static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        reported = [NSMutableSet set];
+        gAIProbeLock      = [NSObject new];
+        gAIProbeEntries   = [NSMutableArray array];
+        gAIProbeSeenItems = [NSMutableSet set];
+        gAIProbeHitItems  = [NSMutableSet set];
+        gAIProbeHitKeys   = [NSMutableSet set];
     });
+}
+
+static NSString *AIProbeShorten(NSString *text, NSUInteger maxLength)
+{
+    if (text.length <= maxLength)
+        return text ?: @"";
+    return [[text substringToIndex:maxLength] stringByAppendingString:@"..."];
+}
+
+// Turns raw bytes around a match into readable text; unreadable bytes become "|".
+static NSString *AIProbePrintableSnippet(NSString *raw, NSRange match)
+{
+    NSUInteger start = match.location > 80 ? match.location - 80 : 0;
+    NSUInteger end   = MIN(raw.length, NSMaxRange(match) + 100);
+    NSString  *slice = [raw substringWithRange:NSMakeRange(start, end - start)];
+    NSMutableString *clean   = [NSMutableString stringWithCapacity:slice.length];
+    BOOL             lastGap = NO;
+    for (NSUInteger i = 0; i < slice.length; i++)
+    {
+        unichar c = [slice characterAtIndex:i];
+        if (c >= 0x20 && c < 0x7F)
+        {
+            [clean appendFormat:@"%C", c];
+            lastGap = NO;
+        }
+        else if (!lastGap)
+        {
+            [clean appendString:@"|"];
+            lastGap = YES;
+        }
+    }
+    return clean;
+}
+
+static void AIProbeNoteHit(NSDictionary *info, NSString *keyword, NSString *where,
+                           NSString *snippet)
+{
+    NSString *title   = info[@"title"] ?: @"";
+    NSString *videoID = info[@"id"] ?: @"";
+    NSString *channel = info[@"channel"] ?: @"";
+    NSString *itemKey = videoID.length > 0 ? videoID : title;
+    NSString *hitKey  = [NSString stringWithFormat:@"%@|%@|%@", itemKey, keyword, where];
+
+    NSString *clipboard = nil;
+    NSString *toast     = nil;
+    @synchronized(gAIProbeLock)
+    {
+        if ([gAIProbeHitKeys containsObject:hitKey] || gAIProbeHitKeys.count >= 200)
+            return;
+        [gAIProbeHitKeys addObject:hitKey];
+        if (itemKey.length > 0)
+            [gAIProbeHitItems addObject:itemKey];
+
+        NSString *entry = [NSString
+            stringWithFormat:@"- title: %@\n  channel: %@\n  id: %@\n  keyword: %@\n  where: %@\n  context: %@",
+                             AIProbeShorten(title, 100), AIProbeShorten(channel, 60), videoID,
+                             keyword, where, snippet];
+        [gAIProbeEntries addObject:entry];
+        while (gAIProbeEntries.count > 8)
+            [gAIProbeEntries removeObjectAtIndex:0];
+
+        NSUInteger hits = gAIProbeHitItems.count;
+        NSUInteger seen = MAX(gAIProbeSeenItems.count, hits);
+        clipboard       = [NSString
+            stringWithFormat:@"AI probe v2: %lu of %lu videos seen so far had a hit\n%@",
+                             (unsigned long) hits, (unsigned long) seen,
+                             [gAIProbeEntries componentsJoinedByString:@"\n"]];
+        toast           = [NSString
+            stringWithFormat:@"AI probe: %lu of %lu videos have a hit (copied to clipboard)\n%@",
+                             (unsigned long) hits, (unsigned long) seen,
+                             AIProbeShorten(title, 50)];
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [UIPasteboard generalPasteboard].string = clipboard;
+    });
+    [Util showToast:toast fromView:nil];
+}
+
+static void ProbeForAILabel(NSArray<id> *objects, NSDictionary *info)
+{
+    AIProbeSetup();
+
+    NSString *itemKey = info[@"id"];
+    if (itemKey.length == 0)
+        itemKey = info[@"title"];
+    if (itemKey.length > 0)
+    {
+        @synchronized(gAIProbeLock)
+        {
+            [gAIProbeSeenItems addObject:itemKey];
+        }
+    }
 
     NSArray<NSString *> *keywords =
         @[ @"synthetic", @"ai-generated", @"ai generated", @"made with ai", @"ai-altered" ];
@@ -1985,13 +2087,9 @@ static void ProbeForAILabel(NSArray<id> *objects)
             {
                 if (![lower containsString:keyword])
                     continue;
-                NSString *message = [NSString stringWithFormat:@"AI probe: \"%@\" in text field %@ (%@)",
-                                                               keyword, key, className];
-                if (reported.count < 20 && ![reported containsObject:message])
-                {
-                    [reported addObject:message];
-                    [Util showToast:message fromView:nil];
-                }
+                AIProbeNoteHit(info, keyword,
+                               [NSString stringWithFormat:@"text field %@ (%@)", key, className],
+                               AIProbeShorten(text, 160));
             }
         }
 
@@ -2010,16 +2108,12 @@ static void ProbeForAILabel(NSArray<id> *objects)
                 continue;
             for (NSString *keyword in keywords)
             {
-                if ([raw rangeOfString:keyword options:NSCaseInsensitiveSearch].location ==
-                    NSNotFound)
+                NSRange match = [raw rangeOfString:keyword options:NSCaseInsensitiveSearch];
+                if (match.location == NSNotFound)
                     continue;
-                NSString *message = [NSString stringWithFormat:@"AI probe: \"%@\" in raw data %@ (%@)",
-                                                               keyword, key, className];
-                if (reported.count < 20 && ![reported containsObject:message])
-                {
-                    [reported addObject:message];
-                    [Util showToast:message fromView:nil];
-                }
+                AIProbeNoteHit(info, keyword,
+                               [NSString stringWithFormat:@"raw data %@ (%@)", key, className],
+                               AIProbePrintableSnippet(raw, match));
             }
         }
     }
@@ -2064,9 +2158,6 @@ static NSDictionary *FastVideoInfoFromNode(id node)
     }
 
     RecordAdapterObjects(objects, result, priorities, textValues);
-#if AI_PROBE
-    ProbeForAILabel(objects);
-#endif
 
     if (isShorts && !IsShortsMetadataTitleText(result[@"title"], result[@"channel"]))
     {
@@ -2103,6 +2194,10 @@ static NSDictionary *FastVideoInfoFromNode(id node)
     }
     if ([result[@"title"] isEqualToString:result[@"channel"]])
         [result removeObjectForKey:@"channel"];
+
+#if AI_PROBE
+    ProbeForAILabel(objects, result);
+#endif
 
     return result.count > 0 ? result.copy : nil;
 }
