@@ -1944,6 +1944,88 @@ static BOOL ObjectIsClassNamed(id object, NSString *className)
     return objectClass && [object isKindOfClass:objectClass];
 }
 
+// ---------------------------------------------------------------------------
+// AI LABEL PROBE (experimental, temporary)
+// Looks through the data YouTube attaches to each feed item for wording that
+// suggests an "AI-generated / altered or synthetic" label. When something is
+// found, a small on-screen message tells you WHERE it was found. Nothing is
+// hidden yet; this build only exists to answer: "does the feed carry the label?"
+// Set AI_PROBE to 0 to switch it off.
+// ---------------------------------------------------------------------------
+#define AI_PROBE 1
+#if AI_PROBE
+static void ProbeForAILabel(NSArray<id> *objects)
+{
+    static NSMutableSet<NSString *> *reported   = nil;
+    static dispatch_once_t           onceToken;
+    dispatch_once(&onceToken, ^{
+        reported = [NSMutableSet set];
+    });
+
+    NSArray<NSString *> *keywords =
+        @[ @"synthetic", @"ai-generated", @"ai generated", @"made with ai", @"ai-altered" ];
+    NSArray<NSString *> *textKeys =
+        @[ @"text", @"attributedText", @"accessibilityLabel", @"label", @"currentTitle" ];
+
+    for (id object in objects)
+    {
+        if (!object)
+            continue;
+        NSString *className = NSStringFromClass([object class]);
+
+        // 1) Text that is shown on (or read aloud for) the item.
+        for (NSString *key in textKeys)
+        {
+            id        value = DirectObjectValue(object, key);
+            NSString *text  = value ? TextFromAccessibilityValue(value) : nil;
+            if (text.length == 0)
+                continue;
+            NSString *lower = text.lowercaseString;
+            for (NSString *keyword in keywords)
+            {
+                if (![lower containsString:keyword])
+                    continue;
+                NSString *message = [NSString stringWithFormat:@"AI probe: \"%@\" in text field %@ (%@)",
+                                                               keyword, key, className];
+                if (reported.count < 20 && ![reported containsObject:message])
+                {
+                    [reported addObject:message];
+                    [Util showToast:message fromView:nil];
+                }
+            }
+        }
+
+        // 2) The raw behind-the-scenes data block for the item.
+        if (!RendererDataObject(object))
+            continue;
+        for (NSString *key in @[ @"data", @"elementData" ])
+        {
+            id data = DirectObjectValue(object, key);
+            if (![data isKindOfClass:[NSData class]] || [(NSData *) data length] == 0 ||
+                [(NSData *) data length] > 400000)
+                continue;
+            // Latin-1 maps every byte to a character, so this never fails on binary data.
+            NSString *raw = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+            if (raw.length == 0)
+                continue;
+            for (NSString *keyword in keywords)
+            {
+                if ([raw rangeOfString:keyword options:NSCaseInsensitiveSearch].location ==
+                    NSNotFound)
+                    continue;
+                NSString *message = [NSString stringWithFormat:@"AI probe: \"%@\" in raw data %@ (%@)",
+                                                               keyword, key, className];
+                if (reported.count < 20 && ![reported containsObject:message])
+                {
+                    [reported addObject:message];
+                    [Util showToast:message fromView:nil];
+                }
+            }
+        }
+    }
+}
+#endif
+
 static NSDictionary *FastVideoInfoFromNode(id node)
 {
     if (!node)
@@ -1982,6 +2064,9 @@ static NSDictionary *FastVideoInfoFromNode(id node)
     }
 
     RecordAdapterObjects(objects, result, priorities, textValues);
+#if AI_PROBE
+    ProbeForAILabel(objects);
+#endif
 
     if (isShorts && !IsShortsMetadataTitleText(result[@"title"], result[@"channel"]))
     {
