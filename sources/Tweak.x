@@ -1058,6 +1058,11 @@ static UICollectionViewCell *FeedCellForSourceView(UIView *sourceView)
     return nil;
 }
 
+// AI label probe (temporary): lets this file call the probe that lives in Util.m
+@interface Util (AIProbe)
++ (void)probeNodeForAILabel:(id)node;
+@end
+
 %hook ELMCellNode
 
 - (void)setElement:(id)element
@@ -1065,6 +1070,7 @@ static UICollectionViewCell *FeedCellForSourceView(UIView *sourceView)
     %orig;
     [FeedDataSourceAdapter invalidateMetadataForNode:self];
     [Util resetFeedVideoMetadataForNode:self];
+    [Util probeNodeForAILabel:self];
 }
 
 %end
